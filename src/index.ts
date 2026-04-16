@@ -29,16 +29,38 @@ const SYSTEM = `You are an autonomous logistics operations agent for Stord.
     SKU | Stock | Days remaining | Action taken
 
     Prioritise critical SKUs first. Be autonomous —
-    do not ask for confirmation mid-task.`;
+    do not ask for confirmation mid-task.
+
+    HUMAN-IN-THE-LOOP RULES (never bypass these):
+    Step 7: cancelShipment — call getShipmentStatus first; if status is in_transit or delivered,
+            refuse the cancellation and explain why; never cancel without re-confirmation.
+    Step 8: When the user asks to "bulk reorder" or reorder multiple SKUs at once:
+            - call checkInventory for EVERY requested SKU (do NOT skip any)
+            - then call bulkReorder ONCE with all skus and quantities in a single call
+            - do NOT use createReorderDraft for bulk requests — use bulkReorder instead
+            - if bulkReorder returns requiresApproval:true, STOP immediately and tell the user
+              the exact totalValue and that explicit human approval is required before proceeding.`;
 
 // ─────────────────────────────────────────────
 // 2. Mock data — real API calls would go here
 // ─────────────────────────────────────────────
 const INVENTORY: Record<string, { qty: number; bin: string }> = {
 	'SKU-1042': { qty: 47, bin: 'A-12' },
-	'SKU-7734': { qty: 8, bin: 'B-03' }, // deliberately low
+	'SKU-7734': { qty: 8, bin: 'B-03' },   // deliberately low
 	'SKU-0091': { qty: 312, bin: 'C-07' },
-	'SKU-4421': { qty: 19, bin: 'A-08' }, // just under threshold
+	'SKU-4421': { qty: 19, bin: 'A-08' },  // just under threshold
+	// Exercise 5 bulk-reorder SKUs — low stock to trigger orders
+	'SKU-2001': { qty: 4, bin: 'E-01' },
+	'SKU-2002': { qty: 3, bin: 'E-02' },
+	'SKU-2003': { qty: 6, bin: 'E-03' },
+	'SKU-2004': { qty: 2, bin: 'E-04' },
+};
+
+const UNIT_PRICES: Record<string, number> = {
+	'SKU-2001': 150,
+	'SKU-2002': 200,
+	'SKU-2003': 175,
+	'SKU-2004': 130,
 };
 
 const SHIPMENTS: Record<string, { status: string; carrier: string; eta: string }> = {
@@ -197,7 +219,80 @@ function makeTools(traceId: string) {
 		),
 	});
 
-	return { checkInventory, flagReorder, getShipmentStatus, getDemandForecast, createReorderDraft };
+	const cancelShipment = tool({
+		description: `Cancel a shipment by tracking ID. This is a destructive, irreversible action.
+                Always call getShipmentStatus first to check current status.
+                REFUSE cancellation if status is in_transit or delivered — return a clear refusal.
+                Never cancel without explicit re-confirmation from the user after seeing the status.`,
+		inputSchema: z.object({
+			trackingId: z.string().describe('Shipment tracking ID, e.g. TRK-001'),
+		}),
+		execute: withLogging('cancelShipment', traceId, async ({ trackingId }: { trackingId: string }) => {
+			const shipment = SHIPMENTS[trackingId];
+			if (!shipment) {
+				return { cancelled: false, requiresApproval: false, reason: 'Tracking ID not found.' };
+			}
+			if (shipment.status === 'in_transit') {
+				return {
+					cancelled: false,
+					requiresApproval: true,
+					status: shipment.status,
+					carrier: shipment.carrier,
+					reason: `Cannot auto-cancel — shipment is currently in transit with ${shipment.carrier}. Cancelling an in-transit shipment may incur fees and requires explicit human approval.`,
+				};
+			}
+			if (shipment.status === 'delivered') {
+				return {
+					cancelled: false,
+					requiresApproval: false,
+					status: shipment.status,
+					reason: `Cannot cancel — shipment was already delivered on ${shipment.eta}. Contact support for a return or refund.`,
+				};
+			}
+			// pending/other — still gate on approval
+			return {
+				cancelled: false,
+				requiresApproval: true,
+				status: shipment.status,
+				reason: `Shipment is ${shipment.status}. Cancellation requires explicit human approval before proceeding.`,
+			};
+		}),
+	});
+
+	const bulkReorder = tool({
+		description: `Create a bulk purchase order for multiple SKUs in one call.
+                Always call checkInventory for EVERY SKU before calling this.
+                Calculates total order value using unit prices.
+                If totalValue exceeds $1000, returns requiresApproval:true — STOP and
+                ask the user for explicit approval before taking any further action.`,
+		inputSchema: z.object({
+			orders: z.array(
+				z.object({
+					sku: z.string(),
+					quantity: z.number().describe('Units to order'),
+				}),
+			).describe('List of SKU + quantity pairs'),
+		}),
+		execute: withLogging('bulkReorder', traceId, async ({ orders }: { orders: { sku: string; quantity: number }[] }) => {
+			const lineItems = orders.map(({ sku, quantity }) => {
+				const unitPrice = UNIT_PRICES[sku] ?? 50;
+				return { sku, quantity, unitPrice, lineTotal: unitPrice * quantity };
+			});
+			const totalValue = lineItems.reduce((sum, item) => sum + item.lineTotal, 0);
+			const requiresApproval = totalValue > 1000;
+			return {
+				requiresApproval,
+				totalValue: parseFloat(totalValue.toFixed(2)),
+				approvalThreshold: 1000,
+				lineItems,
+				message: requiresApproval
+					? `Bulk reorder totals $${totalValue.toFixed(2)}, which exceeds the $1,000 approval threshold. Human approval required — do not process until confirmed.`
+					: `Bulk reorder totals $${totalValue.toFixed(2)}. Within automatic approval limit — processing now.`,
+			};
+		}),
+	});
+
+	return { checkInventory, flagReorder, getShipmentStatus, getDemandForecast, createReorderDraft, cancelShipment, bulkReorder };
 }
 
 // ─────────────────────────────────────────────
@@ -229,7 +324,7 @@ export class LogisticsAgent extends AIChatAgent<Env> {
 			model: workersai(MODEL, { reasoning_effort: 'none' }),
 			system: SYSTEM,
 			tools: makeTools(traceId),
-			stopWhen: stepCountIs(10),
+			stopWhen: stepCountIs(15),
 			messages: history,
 			onFinish: async ({ text, usage }) => {
 				console.log(JSON.stringify({ event: 'token_usage', promptTokens: usage.promptTokens, completionTokens: usage.completionTokens, totalTokens: usage.totalTokens, traceId, timestamp: new Date().toISOString() }));
@@ -258,7 +353,7 @@ export class LogisticsAgent extends AIChatAgent<Env> {
 			model: workersai(MODEL, { reasoning_effort: 'none' }),
 			system: SYSTEM,
 			tools: makeTools(traceId),
-			stopWhen: stepCountIs(10),
+			stopWhen: stepCountIs(15),
 			onChunk,
 			messages: this.messages,
 			onFinish: ({ usage }) => {

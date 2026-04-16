@@ -89,6 +89,9 @@ Keep all existing tools and mock data. Add the following:
     step 5: if reorder quantity is not provided then use (dailySales × leadDays × 1.5) - currentStock formula
     Step 6: if stock under 20 → flagReorder
 
+    ALWAYS use the exact recommendedOrderQty value returned 
+    by getDemandForecast. Never calculate or adjust this number yourself.
+
     Always process ALL requested SKUs before summarising.
     End every multi-SKU response with a summary table showing:
     SKU | Stock | Days remaining | Action taken
@@ -141,6 +144,48 @@ Requirements:
 
 Show each change before applying. Do not change the model.
 Do not change wrangler.jsonc.
+
+## Exercise 5 — Human-in-the-loop 
+Now buildoing Exercise 5 — Human-in-the-loop 
+Keep all existing tools and agent logic exactly as-is.
+Add to src/index.ts:
+
+1. Extend mock inventory with SKU-2001 through SKU-2004
+   (critical stock, see CLAUDE.md for values)
+
+2. Add mock pricing object:
+   const PRICING: Record<string, number> = {
+     'SKU-2001': 450,
+     'SKU-2002': 280,
+     'SKU-2003': 520,
+     'SKU-2004': 190,
+   }
+
+3. cancelShipment (no execute — human approval required)
+- description: "Cancel an outbound shipment. This cannot be undone.
+               Only call when user explicitly requests cancellation. Whenever this tool is called ask for human approval. Do not  call this if shipment status is in-transit or delivered.  Do not proceed without human approval."
+- parameters: trackingId, reason
+
+
+4. bulkReorder (no execute — human approval required)  
+- description: "Place bulk reorder across multiple SKUs.
+               Only call when totalValue exceeds 1000.
+               Always chech for inventory before ordering in bulk.
+               Requires human approval before executing."
+- parameters: skus (array of strings), totalValue (number)
+
+5. Update system prompt — add these rules:
+   "For bulk operations across 3+ critical SKUs:
+    - First call checkInventory on each SKU
+    - Calculate totalValue = sum of (recommendedOrderQty × unitPrice)
+      using PRICING data
+    - If totalValue > 1000 → use bulkReorder tool (requires approval)
+    - If totalValue <= 1000 → use individual createReorderDraft per SKU
+    For cancellations: always use cancelShipment tool,
+    never cancel without explicit user request"
+
+Show changes before applying. Do not touch existing tools.
+Do not change the model.
 
 **Bindings (wrangler.jsonc):**
 - `env.AI` — Cloudflare Workers AI
