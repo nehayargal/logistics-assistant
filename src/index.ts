@@ -14,15 +14,20 @@ export interface Env {
 
 const MODEL = '@cf/zai-org/glm-4.7-flash';
 
-const SYSTEM = `You are a logistics assistant for a warehouse platform.
-               Help operators with inventory, shipments, and reorder decisions.
+const SYSTEM = `You are an autonomous logistics operations agent for Stord.
+    When asked to run an inventory health check or assess
+    multiple SKUs, follow this exact sequence for EACH SKU:
+    Step 1: checkInventory
+    Step 2: getDemandForecast (using quantity from step 1)
+    Step 3: if urgency is high or critical → createReorderDraft
+    Step 4: if stock under 20 → flagReorder
 
-               Rules:
-               1. Always call checkInventory before recommending a reorder.
-               2. If stock is below 50 units, proactively suggest flagging for reorder.
-               3. If stock is critical (below 20), always call flagReorder automatically.
-               4. For shipment questions, use getShipmentStatus.
-               5. Be concise — operators are busy. Lead with the key fact.`;
+    Always process ALL requested SKUs before summarising.
+    End every multi-SKU response with a summary table showing:
+    SKU | Stock | Days remaining | Action taken
+
+    Prioritise critical SKUs first. Be autonomous —
+    do not ask for confirmation mid-task.`;
 
 // ─────────────────────────────────────────────
 // 2. Mock data — real API calls would go here
@@ -128,6 +133,68 @@ const getShipmentStatus = tool({
   },
 });
 
+const DAILY_VELOCITY: Record<string, number> = {
+  'SKU-7734': 4,
+  'SKU-1042': 6,
+  'SKU-4421': 3,
+  'SKU-0091': 2,
+};
+
+const getDemandForecast = tool({
+  description: `Forecast how many days of stock remain for a SKU
+                based on average daily sales velocity. Call this
+                after checkInventory to understand urgency.
+                Do not call without first checking inventory.`,
+  inputSchema: z.object({
+    sku:          z.string().describe('Product SKU code'),
+    currentStock: z.number().describe('Current quantity on hand from checkInventory'),
+  }),
+  execute: async ({ sku, currentStock }: { sku: string; currentStock: number }) => {
+    const dailySales   = DAILY_VELOCITY[sku] ?? 2;
+    const daysRemaining = Math.floor(currentStock / dailySales);
+    const urgency =
+      daysRemaining < 3  ? 'critical' :
+      daysRemaining < 7  ? 'high'     :
+      daysRemaining < 14 ? 'medium'   : 'low';
+    return { sku, daysRemaining, dailySales, urgency };
+  },
+});
+
+const SUPPLIERS: Record<string, { supplier: string; leadDays: number }> = {
+  'SKU-7734': { supplier: 'FastParts Co',   leadDays: 3 },
+  'SKU-1042': { supplier: 'WarehousePro',   leadDays: 5 },
+  'SKU-4421': { supplier: 'QuickStock Ltd', leadDays: 2 },
+};
+
+const createReorderDraft = tool({
+  description: `Create a formal purchase order draft for a SKU.
+                Only call this for SKUs where getDemandForecast
+                shows urgency of high or critical.
+                Always call getDemandForecast before this.`,
+  inputSchema: z.object({
+    sku:           z.string(),
+    quantity:      z.number().describe('Units to order'),
+    urgency:       z.enum(['low', 'medium', 'high', 'critical']),
+    daysRemaining: z.number().describe('Days of stock remaining from getDemandForecast'),
+  }),
+  execute: async ({ sku, quantity, urgency, daysRemaining }: {
+    sku: string; quantity: number; urgency: 'low' | 'medium' | 'high' | 'critical'; daysRemaining: number;
+  }) => {
+    const { supplier, leadDays } = SUPPLIERS[sku] ?? { supplier: 'General Supply', leadDays: 7 };
+    const deliveryDate = new Date(Date.now() + leadDays * 86_400_000).toISOString().slice(0, 10);
+    return {
+      poNumber:                 `PO-${Date.now()}`,
+      sku,
+      quantity,
+      supplier,
+      leadDays,
+      expectedDelivery:         deliveryDate,
+      urgency,
+      willStockoutBeforeDelivery: daysRemaining < leadDays,
+    };
+  },
+});
+
 // ─────────────────────────────────────────────
 // 4. The Agent class
 // Extends AIChatAgent — Cloudflare runs this as a
@@ -155,8 +222,8 @@ export class LogisticsAgent extends AIChatAgent<Env> {
     const result = streamText({
       model:    workersai(MODEL, { reasoning_effort: 'none' }),
       system:   SYSTEM,
-      tools:    { checkInventory, flagReorder, getShipmentStatus },
-      stopWhen: stepCountIs(5),
+      tools:    { checkInventory, flagReorder, getShipmentStatus, getDemandForecast, createReorderDraft },
+      stopWhen: stepCountIs(10),
       messages: history,
       onFinish: async ({ text }) => {
         const assistantMsg = {
@@ -177,8 +244,8 @@ export class LogisticsAgent extends AIChatAgent<Env> {
     return streamText({
       model:    workersai(MODEL, { reasoning_effort: 'none' }),
       system:   SYSTEM,
-      tools:    { checkInventory, flagReorder, getShipmentStatus },
-      stopWhen: stepCountIs(5),
+      tools:    { checkInventory, flagReorder, getShipmentStatus, getDemandForecast, createReorderDraft },
+      stopWhen: stepCountIs(10),
       onChunk,
       messages: this.messages,
     });
