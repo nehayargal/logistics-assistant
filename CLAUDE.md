@@ -35,6 +35,7 @@ If a model causes errors, report the error — do not silently swap models.
 
 All inventory and shipment data are currently **in-memory mocks** — no database.
 
+## Exercise 3 — Multi-step reorder reasoner 
 Upgrade to Exercise 3: multi-step autonomous reasoning.
 Keep all existing tools and mock data. Add the following:
 
@@ -84,7 +85,9 @@ Keep all existing tools and mock data. Add the following:
     Step 1: checkInventory
     Step 2: getDemandForecast (using quantity from step 1)
     Step 3: if urgency is high or critical → createReorderDraft
-    Step 4: if stock under 20 → flagReorder
+    step 4: before crrating Reorder Draft check if there for already exiting po whithin last 8 hours if not then only create new po
+    step 5: if reorder quantity is not provided then use (dailySales × leadDays × 1.5) - currentStock formula
+    Step 6: if stock under 20 → flagReorder
 
     Always process ALL requested SKUs before summarising.
     End every multi-SKU response with a summary table showing:
@@ -99,6 +102,45 @@ Keep all existing tools and mock data. Add the following:
    exactly as they are — do not change the routing Worker
 
 Show each change before applying. Do not change the model.
+
+## Exercise 4: observability and structured logging.
+ 
+Now build Exercise 4: observability and structured logging.
+Keep all existing tools and agent logic exactly as-is.
+Only add logging infrastructure on top.
+
+Requirements:
+
+1. Create a withLogging() higher-order function that wraps
+   any tool execute() function and automatically logs:
+   - tool_start: { event, tool, traceId, input, timestamp }
+   - tool_success: { event, tool, traceId, latencyMs, output, timestamp }
+   - tool_error: { event, tool, traceId, latencyMs, error, timestamp }
+   Use crypto.randomUUID() for traceId.
+   On error: log then re-throw so the agent can handle it.
+
+2. Wrap every existing tool's execute() with withLogging():
+   checkInventory, flagReorder, getShipmentStatus,
+   getDemandForecast, createReorderDraft
+
+3. Add request-level logging in onChatMessage():
+   - Log at start: { event: 'agent_request', message, agentId, traceId }
+   - Log at end: { event: 'agent_response', latencyMs, traceId }
+
+4. Add token usage logging — the model response object contains
+   usage.promptTokens and usage.completionTokens.
+   Log: { event: 'token_usage', promptTokens, completionTokens,
+          totalTokens, traceId }
+
+5. Add a /health GET endpoint in the routing Worker that returns:
+   { status: 'ok', timestamp, version: 'exercise-4' }
+   This is used by monitoring systems to verify the Worker is alive.
+
+6. All logs must be valid JSON on a single line — no multiline logs.
+   Format: console.log(JSON.stringify({ ...fields }))
+
+Show each change before applying. Do not change the model.
+Do not change wrangler.jsonc.
 
 **Bindings (wrangler.jsonc):**
 - `env.AI` — Cloudflare Workers AI
